@@ -198,9 +198,11 @@ class AeloruConfig:
     presumed_domain: str = "nnantisparse"   # "antisparse" | "nnantisparse" | "simplex"
 
     # --- 在线协方差与白化 ---
-    # 预训练 LLM 已有 LayerNorm，输入白化属于重复归一化，过频反而破坏表征。
-    # 默认关闭；从零训练认知模型时用 cognitive_model() 预设开启(500)。
-    whitening_interval: int = 10**9 # 每隔 N 步更新协方差矩阵
+    # 显式开关：whiten_input 在 forward 中无条件执行，仅靠超大 interval 无法关闭
+    # （step_counter=0 时 0 % interval == 0 仍会触发 SVD 并污染 mu_x / W_whiten）。
+    # 预训练 LLM 默认关闭；从零训练认知模型时用 cognitive_model() 开启。
+    whitening_enabled: bool = False
+    whitening_interval: int = 10**9 # 每隔 N 步更新协方差矩阵（仅开启时生效）
 
     # --- DLAM 睡眠 ---
     sleep_condition_threshold: float = 500.0 # 睡眠条件阈值
@@ -266,15 +268,22 @@ class AeloruConfig:
           不会破坏预训练表征，因此可传 neural_dynamics_iterations=N 安全开启低秩 PEM。
         - presumed_domain="none": 关闭硬域约束。
           clamp(0,1) 会把预训练激活中约半数负值截断为 0。
-        - homeostatic_max_gain=2.0: 增益量纲已修正为 1/sqrt(var)，上限相应下调。
-        - whitening_interval=1e9: 预训练模型已有 LayerNorm，输入白化属重复归一化。
+        - homeostatic_enabled=False: 稳态增益按 W0 行范数逐维缩放输出，
+          注入瞬间即破坏预训练模型前向等价（实测 max|Δlogit| 远超 1e-5）。
+          running_var 仍持续维护，供双一维可塑性门控使用。
+        - homeostatic_max_gain=2.0: 仅显式开启稳态增益时生效。
+        - whitening_enabled=False: 输入白化整体短路，forward 不再减 mu_x / 乘 W_whiten。
+          旧版仅靠 whitening_interval=1e9 伪关闭，首个训练步(step_counter=0)仍触发更新。
+        - whitening_interval=1e9: 仅作兼容保留，不参与关闭判定。
 
         用法: AeloruConfig.llm_tuning(r=8, lora_alpha=16)
         """
         defaults = dict(
             neural_dynamics_iterations=0,
             presumed_domain="none",
+            homeostatic_enabled=False,
             homeostatic_max_gain=2.0,
+            whitening_enabled=False,
             whitening_interval=10**9,
             pem_space="lowrank",
         )
@@ -295,6 +304,7 @@ class AeloruConfig:
             neural_dynamics_iterations=5,
             presumed_domain="nnantisparse",
             homeostatic_max_gain=5.0,
+            whitening_enabled=True,
             whitening_interval=500,
             pem_space="output",
         )
@@ -307,25 +317,26 @@ class AeloruConfig:
 # =============================================================================
 
 def quantize_tensor(t: torch.Tensor, bits: int = 8) -> Tuple[torch.Tensor, float, float]:
-    """简单线性量化到 uint8。"""
+    """线性量化到 uint8；scale/zero_point 用 fp32 计算，避免 bf16 舍入污染反量化。"""
     if bits != 8:
         raise NotImplementedError("仅支持 8-bit 量化")
-    t_min = t.min()
-    t_max = t.max()
+    t_f = t.detach().float()
+    t_min = t_f.min()
+    t_max = t_f.max()
+    if not (torch.isfinite(t_min) and torch.isfinite(t_max)):
+        raise ValueError("quantize_tensor: 输入含 NaN/Inf，拒绝量化")
     scale = (t_max - t_min) / 255.0
     if scale < 1e-8:
-        scale = 1.0
+        scale = torch.ones_like(scale)
     zero_point = t_min
-    q = ((t - zero_point) / scale).round().clamp(0, 255).to(torch.uint8)
-    try:
-        return q, scale.item(), zero_point.item()
-    except:
-        return q, scale, zero_point
+    q = ((t_f - zero_point) / scale).round().clamp(0, 255).to(torch.uint8)
+    return q, float(scale.item()), float(zero_point.item())
 
 
 def dequantize_tensor(q: torch.Tensor, scale: float, zero_point: float,
                       dtype: torch.dtype = torch.float16) -> torch.Tensor:
-    return q.to(dtype) * scale + zero_point
+    # fp32 中间量再转目标 dtype：bf16 下直接 *scale + zp 会多丢 1~2 bit 精度。
+    return (q.float() * float(scale) + float(zero_point)).to(dtype)
 
 
 # 全局批量计算缓存
@@ -523,12 +534,14 @@ class AeloruLayer(nn.Module):
         self.register_buffer('bias', torch.empty(self.out_features, dtype=self.cfg.AMP_DTYPE))
 
         # W_acc CPU Offload + 量化
+        # scale / zero_point 用 fp32 存储：bf16/fp16 存不下精确 scale，
+        # 会让反量化后的 W_acc 在注入/合并后都带额外舍入误差。
         self.register_buffer(
             '_W_acc_q',
             torch.zeros(self.out_features, self.in_features, dtype=torch.uint8)
         )
-        self.register_buffer('_W_acc_scale', torch.tensor(1.0, dtype=self.cfg.AMP_DTYPE))
-        self.register_buffer('_W_acc_zp', torch.tensor(0.0, dtype=self.cfg.AMP_DTYPE))
+        self.register_buffer('_W_acc_scale', torch.tensor(1.0, dtype=torch.float32))
+        self.register_buffer('_W_acc_zp', torch.tensor(0.0, dtype=torch.float32))
         self._W_acc_cache = None
 
         # 当前周期工作记忆(低秩适配器)
@@ -1116,7 +1129,9 @@ class AeloruLayer(nn.Module):
     # =================================================================
 
     def whiten_input(self, x: torch.Tensor) -> torch.Tensor:
-        """对输入进行动态白化。"""
+        """关闭时严格透传；开启时才做动态白化。"""
+        if not self.cfg.whitening_enabled:
+            return x
         x_centered = x - self.mu_x.unsqueeze(0)
         return F.linear(x_centered, self.W_whiten)
 
@@ -1301,22 +1316,28 @@ class AeloruLayer(nn.Module):
                 self.lowrank_precision.spectral_filter(self._cy_condition_threshold)
                 self.mu_y_prev.copy_(y_mean)
 
-                # 输入空间统计
-                x_mean = x.mean(dim=0).float()
-                self.mu_x.mul_(self.cfg.lambda_lateral).add_(x_mean, alpha=1 - self.cfg.lambda_lateral)
-                x_bar = x_mean - self.mu_x
-                dC_x = torch.ger(x_bar, x_bar)
-                self.C_x.mul_(self.cfg.lambda_lateral).add_(dC_x, alpha=1 - self.cfg.lambda_lateral)
+                # 输入空间统计：mu_x / C_x 经 whiten_input 与 _update_plasticity
+                # 进入前向和门控，关闭白化时必须冻结在注入时的初值。
+                if self.cfg.whitening_enabled:
+                    x_mean = x.mean(dim=0).float()
+                    self.mu_x.mul_(self.cfg.lambda_lateral).add_(x_mean, alpha=1 - self.cfg.lambda_lateral)
+                    x_bar = x_mean - self.mu_x
+                    dC_x = torch.ger(x_bar, x_bar)
+                    self.C_x.mul_(self.cfg.lambda_lateral).add_(dC_x, alpha=1 - self.cfg.lambda_lateral)
 
-                if self.step_counter % self.cfg.whitening_interval == 0:
-                    try:
-                        C_x_float = self.C_x.float()
-                        U, S, Vh = torch.linalg.svd(C_x_float, full_matrices=False)
-                        S_sqrt_inv = torch.diag(1.0 / torch.sqrt(S + 1e-5))
-                        W_whiten_new = (U @ S_sqrt_inv @ Vh).to(self.W_whiten.dtype)
-                        self.W_whiten.copy_(W_whiten_new)
-                    except RuntimeError:
-                        pass
+                    # 0 % interval == 0 会在第一个训练步触发，必须排除 step 0；
+                    # 同时拒绝用超大 interval 冒充关闭（关闭由 whitening_enabled 显式控制）。
+                    if (self.step_counter > 0
+                            and 0 < self.cfg.whitening_interval < 10**9
+                            and self.step_counter % self.cfg.whitening_interval == 0):
+                        try:
+                            C_x_float = self.C_x.float()
+                            U, S, Vh = torch.linalg.svd(C_x_float, full_matrices=False)
+                            S_sqrt_inv = torch.diag(1.0 / torch.sqrt(S + 1e-5))
+                            W_whiten_new = (U @ S_sqrt_inv @ Vh).to(self.W_whiten.dtype)
+                            self.W_whiten.copy_(W_whiten_new)
+                        except RuntimeError:
+                            pass
 
             # 6. DLAM 睡眠检查(谱滤波 + 原型记忆巩固，可能更新原型重要性)
             if self.should_sleep():
